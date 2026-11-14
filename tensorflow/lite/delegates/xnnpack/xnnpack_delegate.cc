@@ -8113,7 +8113,9 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
       const TfLiteTensor& output_tensor =
           context->tensors[node->outputs->data[0]];
 
-      bool is_supported_int8_tensor = input_tensor.type == kTfLiteInt8;
+      bool is_supported_int8_tensor =
+          input_tensor.type == kTfLiteInt8 &&
+          input_tensor.quantization.type == kTfLiteAffineQuantization;
       if (is_supported_int8_tensor) {
         const auto* quant_params = static_cast<const TfLiteAffineQuantization*>(
             input_tensor.quantization.params);
