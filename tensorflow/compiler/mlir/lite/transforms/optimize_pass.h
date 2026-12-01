@@ -50,6 +50,31 @@ class OptimizePass
   void runOnOperation() override;
 };
 
+// Replaces non-constant shape operands of `tfl.reshape` with constant shape
+// tensors when the output tensor type is ranked with at most one dynamic
+// dimension. Runs post-quantization so it does not perturb QDQ propagation.
+class SimplifyDynamicReshapePass
+    : public Pass<SimplifyDynamicReshapePass, EmptyPassOptions, func::FuncOp> {
+ public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(SimplifyDynamicReshapePass)
+
+  SimplifyDynamicReshapePass() = default;
+  SimplifyDynamicReshapePass(const SimplifyDynamicReshapePass&) {}
+
+  static llvm::StringRef GetArgument() {
+    return "tfl-simplify-dynamic-reshape";
+  }
+
+  static llvm::StringRef GetDescription() {
+    return "Replace dynamic tfl.reshape shape operands with constant shapes "
+           "when the output has at most one dynamic dimension";
+  }
+
+  static llvm::StringRef GetName() { return "SimplifyDynamicReshapePass"; }
+
+  void runOnOperation() override;
+};
+
 }  // namespace TFL
 }  // namespace mlir
 
