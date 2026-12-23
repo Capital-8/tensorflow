@@ -20,6 +20,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "absl/functional/function_ref.h"
 #include "tensorflow/compiler/jit/device_compiler_client.h"
 #include "xla/client/local_client.h"
 
@@ -28,8 +29,13 @@ namespace tensorflow {
 class XlaDeviceCompilerClient
     : public DeviceCompilerClient<xla::LocalExecutable, xla::LocalClient> {
  public:
-  explicit XlaDeviceCompilerClient(xla::LocalClient* client)
-      : client_(client) {}
+  // Runs `sync`, which synchronizes the client's devices, while no other thread
+  // enqueues work (or captures a CUDA graph) on them.
+  using SyncWrapper = void (*)(absl::FunctionRef<void()> sync);
+
+  explicit XlaDeviceCompilerClient(xla::LocalClient* client,
+                                   SyncWrapper sync_wrapper = nullptr)
+      : client_(client), sync_wrapper_(sync_wrapper) {}
 
   absl::StatusOr<std::unique_ptr<xla::LocalExecutable>> BuildExecutable(
       const XlaCompiler::Options& options,
@@ -59,6 +65,7 @@ class XlaDeviceCompilerClient
 
  private:
   xla::LocalClient* const client_;
+  const SyncWrapper sync_wrapper_;
 
   XlaDeviceCompilerClient(const XlaDeviceCompilerClient&) = delete;
   void operator=(const XlaDeviceCompilerClient&) = delete;

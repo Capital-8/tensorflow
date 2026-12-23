@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/log/log.h"
 #include "xla/client/local_client.h"
 
 namespace tensorflow {
@@ -104,12 +105,19 @@ XlaDeviceCompilerClient::LoadExecutable(
 void XlaDeviceCompilerClient::WaitForProgramsToFinish() {
   if (client_ == nullptr) return;
 
-  for (auto* executor : client_->backend().stream_executors()) {
-    bool ok = executor->SynchronizeAllActivity();
-    if (!ok) {
-      LOG(ERROR) << "Error synchronizing activity while waiting for all "
-                    "programs to complete";
+  auto sync_all = [&] {
+    for (auto* executor : client_->backend().stream_executors()) {
+      bool ok = executor->SynchronizeAllActivity();
+      if (!ok) {
+        LOG(ERROR) << "Error synchronizing activity while waiting for all "
+                      "programs to complete";
+      }
     }
+  };
+  if (sync_wrapper_ != nullptr) {
+    sync_wrapper_(sync_all);
+  } else {
+    sync_all();
   }
 }
 

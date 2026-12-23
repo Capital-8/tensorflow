@@ -25,6 +25,8 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
+#include "absl/base/thread_annotations.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
@@ -66,11 +68,12 @@ using PjRtDeviceExecutablePersistor =
 
 XlaDeviceCompiler* CreateXlaDeviceCompiler(
     const XlaDeviceExecutablePersistor::Config& persistor_config,
-    DeviceType compilation_device_type, xla::LocalClient* local_client) {
+    DeviceType compilation_device_type, xla::LocalClient* local_client,
+    XlaDeviceCompilerClient::SyncWrapper sync_wrapper = nullptr) {
   return new XlaDeviceCompiler(
       std::make_unique<XlaDeviceExecutablePersistor>(
           std::move(persistor_config), compilation_device_type),
-      std::make_unique<XlaDeviceCompilerClient>(local_client));
+      std::make_unique<XlaDeviceCompilerClient>(local_client, sync_wrapper));
 }
 
 PjRtDeviceCompiler* CreatePjRtDeviceCompiler(DeviceType compilation_device_type,
@@ -157,16 +160,44 @@ absl::Status GetCompilationDeviceTypeAndPjRtClient(
   return absl::OkStatus();
 }
 
+struct ComputeStreamMutexes {
+  absl::Mutex mu;
+  std::map<std::pair<std::string, int>, absl::Mutex> by_stream
+      ABSL_GUARDED_BY(mu);
+};
+
+ComputeStreamMutexes& GetComputeStreamMutexes() {
+  static absl::NoDestructor<ComputeStreamMutexes> mutexes;
+  return *mutexes;
+}
+
 absl::Mutex* GetComputeStreamEnqueueMutex(const std::string& device_type,
                                           int logical_device_id) {
   if (logical_device_id < 0) {
     return nullptr;
   }
-  static absl::NoDestructor<absl::Mutex> mu;
-  static absl::NoDestructor<std::map<std::pair<std::string, int>, absl::Mutex>>
-      stream_mutexes;
-  absl::MutexLock lock(*mu);
-  return &(*stream_mutexes)[{device_type, logical_device_id}];
+  ComputeStreamMutexes& mutexes = GetComputeStreamMutexes();
+  absl::MutexLock lock(mutexes.mu);
+  return &mutexes.by_stream[{device_type, logical_device_id}];
+}
+
+// Runs `sync` while holding every compute stream mutex. Device compilers
+// synchronize whole GPUs on teardown, and a synchronization while another
+// session enqueues work or captures a CUDA graph on any stream of that GPU
+// breaks the capture or crashes in the driver (b/356409684). Launches hold at
+// most one of these mutexes and never take `mutexes.mu` while holding it, so
+// there is no lock-order cycle.
+void SyncUnderAllComputeStreamLocks(absl::FunctionRef<void()> sync)
+    ABSL_NO_THREAD_SAFETY_ANALYSIS {
+  ComputeStreamMutexes& mutexes = GetComputeStreamMutexes();
+  absl::MutexLock lock(mutexes.mu);
+  for (auto& [stream, mu] : mutexes.by_stream) {
+    mu.lock();
+  }
+  sync();
+  for (auto& [stream, mu] : mutexes.by_stream) {
+    mu.unlock();
+  }
 }
 }  // namespace
 
@@ -248,7 +279,10 @@ absl::Status BuildXlaDeviceCompiler(DeviceBase* device,
     *xla_device_compiler = CreateXlaDeviceCompiler(
         persistor_config,
         platform_info.xla_device_metadata()->jit_device_type(),
-        platform_info.xla_device_metadata()->client());
+        platform_info.xla_device_metadata()->client(),
+        platform_info.device_type() == DEVICE_XLA_GPU
+            ? &SyncUnderAllComputeStreamLocks
+            : nullptr);
     return absl::OkStatus();
   }
 
@@ -308,8 +342,11 @@ absl::Status BuildXlaDeviceCompiler(DeviceBase* device,
   TF_ASSIGN_OR_RETURN(
       auto client, xla::ClientLibrary::GetOrCreateLocalClient(client_options));
 
-  *xla_device_compiler = CreateXlaDeviceCompiler(
-      persistor_config, compilation_device_type, client);
+  *xla_device_compiler =
+      CreateXlaDeviceCompiler(persistor_config, compilation_device_type, client,
+                              platform_info.device_type() == DEVICE_GPU
+                                  ? &SyncUnderAllComputeStreamLocks
+                                  : nullptr);
   return absl::OkStatus();
 }
 

@@ -282,6 +282,56 @@ TEST_F(XlaPlatformInfoTest,
       XlaPlatformInfoFromDevice(device_setup_.GetDevice(DEVICE_GPU));
   RunConcurrently(info, info, /*should_lock_b=*/false);
 }
+
+TEST_F(XlaPlatformInfoTest,
+       DeviceCompilerDestructionWaitsForComputeStreamLock) {
+  device_setup_.AddDevicesAndSetUp({DEVICE_GPU, DEVICE_XLA_GPU});
+  Device* gpu = device_setup_.GetDevice(DEVICE_GPU);
+  Device* xla_gpu = device_setup_.GetDevice(DEVICE_XLA_GPU);
+  XlaPlatformInfo gpu_info = XlaPlatformInfoFromDevice(gpu);
+  XlaPlatformInfo xla_gpu_info = XlaPlatformInfoFromDevice(xla_gpu);
+
+  auto verify_teardown_waits = [&](Device* compiler_device,
+                                   const XlaPlatformInfo& compiler_info,
+                                   const XlaPlatformInfo& locked_info) {
+    XlaDeviceCompiler* compiler = nullptr;
+    TF_ASSERT_OK(BuildXlaDeviceCompiler(
+        compiler_device, device_setup_.flr(), compiler_info,
+        DeviceType(DEVICE_GPU_XLA_JIT), &compiler));
+    ASSERT_NE(compiler, nullptr);
+
+    absl::Notification lock_acquired;
+    absl::Notification release_lock;
+    absl::Notification destroyed;
+    std::atomic<bool> lock_released{false};
+
+    std::unique_ptr<tsl::Thread> holder(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions(), "compute_lock_holder", [&] {
+          locked_info.RunWithGpuComputeStreamLock(/*should_lock=*/true, [&] {
+            lock_acquired.Notify();
+            release_lock.WaitForNotification();
+            lock_released.store(true);
+          });
+        }));
+    lock_acquired.WaitForNotification();
+
+    std::unique_ptr<tsl::Thread> destroyer(tsl::Env::Default()->StartThread(
+        tsl::ThreadOptions(), "compiler_destroyer", [&] {
+          compiler->Unref();
+          destroyed.Notify();
+        }));
+    absl::SleepFor(absl::Milliseconds(50));
+    EXPECT_FALSE(destroyed.HasBeenNotified());
+
+    release_lock.Notify();
+    destroyed.WaitForNotification();
+    EXPECT_TRUE(lock_released.load());
+  };
+
+  verify_teardown_waits(gpu, gpu_info, gpu_info);
+  verify_teardown_waits(gpu, gpu_info, xla_gpu_info);
+  verify_teardown_waits(xla_gpu, xla_gpu_info, gpu_info);
+}
 #endif
 
 TEST_F(XlaPlatformInfoTest,
